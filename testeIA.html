@@ -642,8 +642,8 @@
           }
           setProgress(40, "IA não achou NF nítida, usando OCR local...", "ocr");
         } catch (aiErr) {
-          el("ocrStatus").textContent = `Aviso IA (${aiErr.message}). Alternando para OCR local...`;
-          setProgress(35, "Alternando para OCR local...", "ocr");
+          el("ocrStatus").textContent = `Erro na IA (${aiErr.message}). Alternando para OCR local...`;
+          setProgress(35, "Falha na IA, usando OCR local...", "ocr");
         }
       }
 
@@ -695,13 +695,20 @@
         if (lastOcrWords.length > 0) {
           const best = lastOcrWords[0];
           el("nfInput").value = best.digits;
-          drawPreviewFromCanvas(lastRotatedCanvas, best, false);
+          drawPreviewFromCanvas(lastRotatedCanvas, best.bbox, false);
           el("ocrStatus").textContent = `NF detectada: ${best.digits} — ou toque direto em qualquer número na imagem.`;
         } else {
           el("ocrStatus").textContent = "Toque direto em cima do número da NF na foto para ler ou digite no campo.";
         }
+        setProgress(100, "Leitura concluída", "done");
       } catch (err) {
         el("ocrStatus").textContent = "Erro no OCR automático. Toque direto no número da NF na foto: " + err.message;
+        setProgress(100, "OCR finalizado com aviso", "done");
+      } finally {
+        const container = el("progressContainer");
+        if (container && !container.classList.contains("hidden")) {
+          setTimeout(() => container.classList.add("hidden"), 1800);
+        }
       }
     }
 
@@ -874,7 +881,14 @@
               });
               if (selectedStreet === antigo) selectedStreet = streets[idx];
               saveState();
-              renderAll();
+              const btnCloseOverlay = el("btnCloseOverlay");
+    if (btnCloseOverlay) {
+      btnCloseOverlay.addEventListener("click", () => {
+        el("progressContainer").classList.add("hidden");
+      });
+    }
+
+    renderAll();
             }
           })
         );
@@ -1204,7 +1218,10 @@
       <div class="w-full h-3.5 bg-slate-800 rounded-full overflow-hidden border border-slate-700/70">
         <div id="progressBarFill" class="h-full bg-gradient-to-r from-emerald-500 via-cyan-400 to-indigo-500 transition-all duration-300 ease-out" style="width: 0%;"></div>
       </div>
-      <p id="progressSubtext" class="text-xs text-slate-400">Não feche a tela enquanto a gravação está em andamento.</p>
+      <div class="flex items-center justify-between gap-2">
+        <p id="progressSubtext" class="text-xs text-slate-400">Não feche a tela enquanto a gravação está em andamento.</p>
+        <button id="btnCloseOverlay" type="button" class="text-[11px] text-slate-400 hover:text-white underline shrink-0">Fechar</button>
+      </div>
     </div>
   </div>
 </body>
