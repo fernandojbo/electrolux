@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Endereçamento de Devolução v7 - IA Gemini (NF / Negrito Grande) + OCR</title>
+  <title>Endereçamento de Devolução v8 - Girar + Zoom/Recorte antes da IA</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
@@ -114,11 +114,29 @@
           </label>
         </div>
 
-        <div class="relative bg-slate-950 border border-slate-800 rounded-xl overflow-hidden min-h-[220px] flex items-center justify-center">
-          <canvas id="previewCanvas" class="max-w-full max-h-[340px] hidden cursor-crosshair touch-none"></canvas>
+        <div class="relative bg-slate-950 border border-slate-800 rounded-xl overflow-hidden min-h-[240px] flex items-center justify-center">
+          <canvas id="previewCanvas" class="max-w-full max-h-[360px] hidden cursor-grab active:cursor-grabbing touch-none"></canvas>
           <div id="emptyPreview" class="text-center p-6 text-slate-500 text-sm">
-            Tire uma foto ou envie uma etiqueta. Depois, <strong class="text-slate-300">toque direto em cima do número da NF</strong> na imagem para preencher o campo.
+            Tire uma foto ou envie uma etiqueta. Depois, <strong class="text-slate-300">gire 90°, dê zoom e arraste</strong> para enquadrar a área da NF antes de enviar para a IA/OCR.
           </div>
+        </div>
+
+        <!-- Controles de Pré-ajuste (Girar / Zoom / Arrastar) antes de enviar para IA/OCR -->
+        <div id="cropControls" class="hidden bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-semibold text-slate-300">Zoom no enquadramento: <span id="zoomValueLabel" class="text-emerald-300 font-mono">1.0x</span></span>
+            <button id="btnResetView" type="button" class="text-slate-400 hover:text-white underline">Centralizar / Resetar</button>
+          </div>
+          <input id="zoomSlider" type="range" min="1" max="4" step="0.1" value="1" class="w-full accent-emerald-500 cursor-pointer" />
+          <div class="grid grid-cols-2 gap-2">
+            <button id="btnRotateCrop90" type="button" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition">
+              Girar 90°
+            </button>
+            <button id="btnAnalyzeView" type="button" class="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shadow">
+              Analisar Área (IA / OCR)
+            </button>
+          </div>
+          <p class="text-[11px] text-slate-500">Dica: arraste a imagem com o dedo para centralizar o número da NF no quadro e depois toque em <strong class="text-emerald-300">Analisar Área (IA / OCR)</strong>.</p>
         </div>
 
         <div id="ocrStatus" class="text-xs text-slate-400">Aguardando imagem da etiqueta...</div>
@@ -287,6 +305,12 @@
     let currentRotationDeg = -90;
     let lastImageSource = null;
     let lastRotatedCanvas = null;
+    let cropZoom = 1;
+    let panX = 0; // normalized offset in canvas pixels
+    let panY = 0;
+    let isDraggingPan = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
     let lastOcrWords = [];
     let isReadingCrop = false;
     let confirmBannerTimer = null;
@@ -454,6 +478,49 @@
       const density = darkPixels / Math.max(1, totalPixels);
       const heightScore = h / 22;
       return density * 100 + heightScore * 16;
+    }
+
+    function getFramedCropCanvas(outputMaxW = 1200) {
+      if (!lastRotatedCanvas) return null;
+      const srcW = lastRotatedCanvas.width;
+      const srcH = lastRotatedCanvas.height;
+      const viewW = srcW / cropZoom;
+      const viewH = srcH / cropZoom;
+
+      // Clamp pan so we never leave the image bounds
+      const maxPanX = Math.max(0, (srcW - viewW) / 2);
+      const maxPanY = Math.max(0, (srcH - viewH) / 2);
+      panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+      panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+
+      const sx = (srcW - viewW) / 2 + panX;
+      const sy = (srcH - viewH) / 2 + panY;
+
+      const scale = Math.min(1, outputMaxW / viewW);
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, Math.round(viewW * scale));
+      out.height = Math.max(1, Math.round(viewH * scale));
+      const ctx = out.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(lastRotatedCanvas, sx, sy, viewW, viewH, 0, 0, out.width, out.height);
+      return out;
+    }
+
+    function renderInteractivePreview() {
+      if (!lastRotatedCanvas) return;
+      const preview = el("previewCanvas");
+      const ctx = preview.getContext("2d");
+      const framed = getFramedCropCanvas(540);
+      if (!framed) return;
+      preview.width = framed.width;
+      preview.height = framed.height;
+      ctx.drawImage(framed, 0, 0);
+      preview.classList.remove("hidden");
+      el("emptyPreview").classList.add("hidden");
+      const controls = el("cropControls");
+      if (controls) controls.classList.remove("hidden");
+      const lbl = el("zoomValueLabel");
+      if (lbl) lbl.textContent = cropZoom.toFixed(1) + "x";
     }
 
     function drawPreviewFromCanvas(sourceCanvas, highlightRect, isTapMarker = false) {
@@ -664,15 +731,16 @@
 
     async function processCurrentImage() {
       if (!lastImageSource) return;
-      lastRotatedCanvas = buildRotatedCanvas(lastImageSource, currentRotationDeg, 1200);
-      drawPreviewFromCanvas(lastRotatedCanvas, null);
+      lastRotatedCanvas = buildRotatedCanvas(lastImageSource, currentRotationDeg, 1600);
+      const analysisCanvas = getFramedCropCanvas(1200) || lastRotatedCanvas;
+      renderInteractivePreview();
 
       // Se a chave da IA Gemini estiver configurada, usa Visão IA primeiro
       if (aiApiKey) {
         el("ocrStatus").textContent = "IA analisando a foto para identificar a Nota Fiscal...";
         setProgress(25, "IA analisando imagem da etiqueta...", "ocr");
         try {
-          const aiResult = await extractNfWithGemini(lastRotatedCanvas);
+          const aiResult = await extractNfWithGemini(analysisCanvas);
           if (aiResult.alternativas.length) {
             const altCandidates = aiResult.alternativas.map((d) => ({ digits: d, bbox: null }));
             lastOcrWords = altCandidates;
@@ -712,11 +780,11 @@
             }
           }
         });
-        const { data } = await worker.recognize(lastRotatedCanvas);
+        const { data } = await worker.recognize(analysisCanvas);
         await worker.terminate();
         setProgress(95, "Filtrando candidatos...", "ocr");
 
-        const rCtx = lastRotatedCanvas.getContext("2d");
+        const rCtx = analysisCanvas.getContext("2d");
         const fullText = data.text || "";
 
         const words = (data.words || [])
@@ -749,7 +817,7 @@
         if (lastOcrWords.length > 0) {
           const best = lastOcrWords[0];
           el("nfInput").value = best.digits;
-          drawPreviewFromCanvas(lastRotatedCanvas, best.bbox, false);
+          drawPreviewFromCanvas(analysisCanvas, best.bbox, false);
           el("ocrStatus").textContent = `NF detectada: ${best.digits} — ou toque direto em qualquer número na imagem.`;
         } else {
           el("ocrStatus").textContent = "Toque direto em cima do número da NF na foto para ler ou digite no campo.";
@@ -771,7 +839,13 @@
       img.onload = () => {
         lastImageSource = img;
         currentRotationDeg = -90;
-        processCurrentImage();
+        cropZoom = 1;
+        panX = 0;
+        panY = 0;
+        if (el("zoomSlider")) el("zoomSlider").value = "1";
+        lastRotatedCanvas = buildRotatedCanvas(lastImageSource, currentRotationDeg, 1600);
+        renderInteractivePreview();
+        el("ocrStatus").textContent = "Foto carregada! Gire 90°, dê zoom e arraste para enquadrar a NF. Depois toque em 'Analisar Área (IA / OCR)'.";
       };
       img.src = URL.createObjectURL(file);
     }
@@ -1077,9 +1151,30 @@
       }
     }
 
-    el("previewCanvas").addEventListener("click", (e) => {
-      readCroppedRegionAt(e.clientX, e.clientY);
+    const pv = el("previewCanvas");
+    pv.addEventListener("pointerdown", (e) => {
+      if (!lastRotatedCanvas || cropZoom <= 1.01) return;
+      isDraggingPan = true;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      pv.setPointerCapture(e.pointerId);
     });
+    pv.addEventListener("pointermove", (e) => {
+      if (!isDraggingPan || !lastRotatedCanvas) return;
+      const rect = pv.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      const scaleX = (lastRotatedCanvas.width / cropZoom) / rect.width;
+      const scaleY = (lastRotatedCanvas.height / cropZoom) / rect.height;
+      panX -= dx * scaleX;
+      panY -= dy * scaleY;
+      renderInteractivePreview();
+    });
+    pv.addEventListener("pointerup", () => { isDraggingPan = false; });
+    pv.addEventListener("pointercancel", () => { isDraggingPan = false; });
 
     el("btnSaveAddress").addEventListener("click", async () => {
       const nf = el("nfInput").value.trim();
@@ -1113,10 +1208,43 @@
       showAddressConfirmation(nf, ruaDestino, posicaoDestino, status);
     });
 
-    el("btnRotate90").addEventListener("click", () => {
+    function handleRotate90() {
       currentRotationDeg = (currentRotationDeg + 90) % 360;
-      if (lastImageSource) processCurrentImage();
-    });
+      if (lastImageSource) {
+        panX = 0;
+        panY = 0;
+        lastRotatedCanvas = buildRotatedCanvas(lastImageSource, currentRotationDeg, 1600);
+        renderInteractivePreview();
+        el("ocrStatus").textContent = `Imagem girada (${currentRotationDeg}°). Ajuste o zoom e toque em 'Analisar Área (IA / OCR)'.`;
+      }
+    }
+
+    el("btnRotate90").addEventListener("click", handleRotate90);
+    if (el("btnRotateCrop90")) el("btnRotateCrop90").addEventListener("click", handleRotate90);
+
+    if (el("btnAnalyzeView")) {
+      el("btnAnalyzeView").addEventListener("click", () => {
+        if (!lastImageSource) return;
+        processCurrentImage();
+      });
+    }
+
+    if (el("btnResetView")) {
+      el("btnResetView").addEventListener("click", () => {
+        cropZoom = 1;
+        panX = 0;
+        panY = 0;
+        if (el("zoomSlider")) el("zoomSlider").value = "1";
+        renderInteractivePreview();
+      });
+    }
+
+    if (el("zoomSlider")) {
+      el("zoomSlider").addEventListener("input", (e) => {
+        cropZoom = Number(e.target.value) || 1;
+        renderInteractivePreview();
+      });
+    }
 
     el("btnToggleBoldFilter").addEventListener("click", () => {
       boldFilterActive = !boldFilterActive;
