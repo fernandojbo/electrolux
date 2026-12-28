@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Endereçamento de Devolução - IA + OCR (6 Ruas + 5 Corredores)</title>
+  <title>Endereçamento de Devolução v6 - IA Gemini + OCR Fallback</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
@@ -491,8 +491,8 @@
       const cx = relX * lastRotatedCanvas.width;
       const cy = relY * lastRotatedCanvas.height;
 
-      const cropW = Math.min(lastRotatedCanvas.width, Math.round(lastRotatedCanvas.width * 0.34));
-      const cropH = Math.min(lastRotatedCanvas.height, Math.round(lastRotatedCanvas.height * 0.16));
+      const cropW = Math.min(lastRotatedCanvas.width, Math.round(lastRotatedCanvas.width * 0.28));
+      const cropH = Math.min(lastRotatedCanvas.height, Math.round(lastRotatedCanvas.height * 0.11));
       const x0 = Math.max(0, Math.round(cx - cropW / 2));
       const y0 = Math.max(0, Math.round(cy - cropH / 2));
       const actualW = Math.min(lastRotatedCanvas.width - x0, cropW);
@@ -507,9 +507,31 @@
 
       drawPreviewFromCanvas(lastRotatedCanvas, { x0, y0, x1: x0 + actualW, y1: y0 + actualH }, true);
       isReadingCrop = true;
-      el("ocrStatus").textContent = "Lendo número no ponto tocado...";
+      el("ocrStatus").textContent = "Analisando área tocada...";
 
       try {
+        if (aiApiKey) {
+          setProgress(35, "IA analisando recorte...", "ocr");
+          try {
+            const aiCrop = await extractNfWithGemini(cropCanvas, true);
+            if (aiCrop.nf && aiCrop.nf.length >= 4 && aiCrop.nf.length <= 9) {
+              el("nfInput").value = aiCrop.nf;
+              const merged = [
+                { digits: aiCrop.nf, bbox: null },
+                ...aiCrop.alternativas.map((d) => ({ digits: d, bbox: null })),
+                ...lastOcrWords
+              ];
+              lastOcrWords = merged;
+              renderCandidates(merged);
+              setProgress(100, `IA leu ${aiCrop.nf}`, "done");
+              el("ocrStatus").textContent = `IA identificou no recorte: ${aiCrop.nf} (confiança ${aiCrop.confianca}).`;
+              return;
+            }
+          } catch (aiErr) {
+            el("ocrStatus").textContent = `Aviso IA (${aiErr.message}). Usando OCR no recorte...`;
+          }
+        }
+
         setProgress(15, "Iniciando OCR do recorte...", "ocr");
         const worker = await Tesseract.createWorker("por", 1, {
           logger: (m) => {
@@ -527,21 +549,28 @@
         const tokens = rawText
           .split(/\s+/)
           .map((t) => t.replace(/\D/g, ""))
-          .filter((d) => d.length >= 4 && d.length <= 9);
+          .filter((d) => d.length >= 5 && d.length <= 8);
 
-        const chosen = tokens.sort((a, b) => b.length - a.length)[0] || rawText.replace(/\D/g, "");
-        if (chosen) {
+        if (tokens.length > 0) {
+          const uniqueTokens = [...new Set(tokens)];
+          const chosen = uniqueTokens.sort((a, b) => Math.abs(a.length - 6) - Math.abs(b.length - 6))[0];
+          const candObjs = uniqueTokens.map((d) => ({ digits: d, bbox: null }));
+          lastOcrWords = [...candObjs, ...lastOcrWords];
+          renderCandidates(lastOcrWords);
           el("nfInput").value = chosen;
-          el("nfInput").focus();
-          el("ocrStatus").textContent = `NF capturada no toque: ${chosen} (toque em outro ponto se quiser ajustar)`;
+          el("ocrStatus").textContent = `OCR no recorte: ${chosen} — confira as opções abaixo antes de salvar.`;
         } else {
-          el("nfInput").focus();
-          el("ocrStatus").textContent = "Não saiu dígito nítido nesse toque. Tente tocar mais centralizado ou digite no campo NF.";
+          el("ocrStatus").textContent = "Sem NF nítida no recorte (evitado número inventado). Toque em outro ponto ou digite.";
         }
       } catch (err) {
         el("ocrStatus").textContent = "Erro ao ler ponto tocado: " + err.message;
+        setProgress(100, "Leitura finalizada", "done");
       } finally {
         isReadingCrop = false;
+        const container = el("progressContainer");
+        if (container && !container.classList.contains("hidden")) {
+          setTimeout(() => container.classList.add("hidden"), 1500);
+        }
       }
     }
 
@@ -562,12 +591,14 @@
       return dataUrl.split(",")[1];
     }
 
-    async function extractNfWithGemini(canvas) {
+    async function extractNfWithGemini(canvas, isCrop = false) {
       const base64Image = canvasToJpegBase64(canvas, 0.85);
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(aiApiKey)}`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(aiApiKey)}`;
       const prompt = [
         "Você é um especialista em logística e leitura de etiquetas de transporte e DANFE no Brasil.",
-        "Analise esta imagem e identifique EXCLUSIVAMENTE o número da NOTA FISCAL (NF / NR / NFe).",
+        isCrop
+          ? "Analise este recorte de etiqueta e identifique o número da NOTA FISCAL (NF / NR / NFe), ignorando PED, CEP, telefone, CNPJ e código de barras."
+          : "Analise esta imagem e identifique EXCLUSIVAMENTE o número da NOTA FISCAL (NF / NR / NFe).",
         "Ignore CEP, número do pedido (PED), telefone, CNPJ, data, hora, peso, volume e código de barras longo.",
         "Responda SOMENTE com um JSON válido neste formato exato:",
         '{"nf":"somente_digitos","confianca":"alta|media|baixa","alternativas":["digitos"],"observacao_sugerida":"texto curto ou vazio"}'
@@ -588,30 +619,42 @@
         }
       };
 
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
 
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`API ${res.status}: ${errText.slice(0, 120)}`);
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`API ${res.status}: ${errText.slice(0, 120)}`);
+        }
+
+        const json = await res.json();
+        const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+        const parsed = JSON.parse(rawText);
+        const nfClean = String(parsed.nf || "").replace(/\D/g, "");
+        const alts = Array.isArray(parsed.alternativas)
+          ? parsed.alternativas.map((v) => String(v).replace(/\D/g, "")).filter((v) => v.length >= 4 && v.length <= 9 && v !== nfClean)
+          : [];
+        return {
+          nf: nfClean,
+          confianca: parsed.confianca || "media",
+          alternativas: alts,
+          observacao_sugerida: String(parsed.observacao_sugerida || "").trim()
+        };
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          throw new Error("Tempo limite da IA (12s)");
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
       }
-
-      const json = await res.json();
-      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-      const parsed = JSON.parse(rawText);
-      const nfClean = String(parsed.nf || "").replace(/\D/g, "");
-      const alts = Array.isArray(parsed.alternativas)
-        ? parsed.alternativas.map((v) => String(v).replace(/\D/g, "")).filter((v) => v.length >= 4 && v !== nfClean)
-        : [];
-      return {
-        nf: nfClean,
-        confianca: parsed.confianca || "media",
-        alternativas: alts,
-        observacao_sugerida: String(parsed.observacao_sugerida || "").trim()
-      };
     }
 
     async function processCurrentImage() {
@@ -625,6 +668,11 @@
         setProgress(25, "IA analisando imagem da etiqueta...", "ocr");
         try {
           const aiResult = await extractNfWithGemini(lastRotatedCanvas);
+          if (aiResult.alternativas.length) {
+            const altCandidates = aiResult.alternativas.map((d) => ({ digits: d, bbox: null }));
+            lastOcrWords = altCandidates;
+            renderCandidates(altCandidates);
+          }
           if (aiResult.nf) {
             el("nfInput").value = aiResult.nf;
             if (aiResult.observacao_sugerida && !el("obsInput").value.trim()) {
